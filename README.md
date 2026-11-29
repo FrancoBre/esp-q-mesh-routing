@@ -4,6 +4,169 @@ This project implements a mesh network routing system using **Q-Routing** as des
 
 Each ESP device handles packet reception and transmission in the mesh network. The routing logic minimizes **estimated delivery time**. Q-values represent the estimated time to deliver a packet to the destination via each neighbor—**lower Q means a better path**.
 
+## Quick Start with Docker
+
+This is the recommended way to run the host-side monitoring software. It does
+not build or flash the ESP8266 firmware. Native Linux is the supported host for
+USB serial access; the receiver must already be flashed.
+
+### 1. Clone and connect the receiver
+
+```bash
+git clone https://github.com/FrancoBre/esp-q-mesh-routing.git
+cd esp-q-mesh-routing
+```
+
+Connect the ESP8266 running `receiver-node.ino` with a USB **data** cable. Find
+its device path with either of these standard Linux commands:
+
+```bash
+ls -l /dev/serial/by-id/
+ls -l /dev/ttyUSB* /dev/ttyACM* 2>/dev/null
+```
+
+The default is `/dev/ttyUSB0`. If that is the receiver, no configuration file
+is needed. For another path, create `.env` from the example and edit
+`SERIAL_PORT`:
+
+```bash
+cp .env.example .env
+```
+
+The middleware always sees the single mapped device as `/dev/receiver` inside
+its container and opens it explicitly at 115200 baud. The container is not
+privileged and the rest of `/dev` is not mounted.
+
+### 2. Start monitoring
+
+```bash
+docker compose up --build
+```
+
+When the server and middleware are running, open
+[http://localhost:5000](http://localhost:5000). Compose waits for the server's
+health check before starting the serial middleware. Container-to-container
+telemetry goes to `http://server:5000/data`; `localhost` is used only by the
+browser-facing port, which is bound to the host loopback interface.
+
+Power the physical network in this order: receiver, intermediate nodes, then
+sender. Inject packets using the mode configured in
+`data/injection-schedule.json` (for the default button-driven mode, press the
+sender's FLASH button). Dashboard events from this point are actual physical
+experimental measurements.
+
+The two persistent files are stored on the host and survive container removal
+and image rebuilds:
+
+- `experiment-data/learning_results_log.txt` — receiver serial deliveries
+- `experiment-data/received_data.log` — events persisted and replayed by the server
+
+Stop the stack gracefully with `Ctrl+C`, or from another terminal:
+
+```bash
+docker compose down
+```
+
+### Start a fresh experiment
+
+From the repository root, run:
+
+```bash
+tools/reset-experiment.sh --dry-run
+tools/reset-experiment.sh
+docker compose start middleware
+```
+
+The reset script stops a running Compose middleware before truncating both
+Docker and native log locations. It then calls `/api/reset` from **inside** the
+server container, so the endpoint's localhost-only security restriction stays
+intact. It clears the server's in-memory state and refreshes connected
+dashboards. If the whole stack was stopped instead, use `docker compose up`
+after resetting.
+
+### Test the dashboard without hardware
+
+Start only the server; this does not require a serial device:
+
+```bash
+docker compose up --build server
+```
+
+In another terminal, submit the included representative event:
+
+```bash
+curl --fail --request POST \
+  --header 'Content-Type: application/json' \
+  --data @tools/smoke-test-payload.json \
+  http://127.0.0.1:5000/data
+curl --fail http://127.0.0.1:5000/api/state
+```
+
+The dashboard should show packet 1 with a two-hop path, and the event should
+appear in `experiment-data/received_data.log`. This payload is **synthetic test
+telemetry**, not an experimental measurement; reset it before collecting real
+results. Plotly 2.35.2 is bundled in the server image, so the dashboard needs
+no internet connection after the image has been built.
+
+### Diagnostics and troubleshooting
+
+Follow service output with:
+
+```bash
+docker compose logs --follow server middleware
+```
+
+Enable the middleware's existing detailed logging and request one distributed
+diagnostic snapshot by setting this line in `.env`, then recreating the
+middleware:
+
+```dotenv
+MIDDLEWARE_ARGS=--verbose --diagnostics
+```
+
+```bash
+docker compose up --build --force-recreate middleware
+```
+
+`--diagnostics` writes `D` to the receiver once after opening the port. Use
+only `--verbose` if no snapshot is wanted. Diagnostic responses are visible as
+`DIAG_DATA:<JSON>` in `docker compose logs middleware`.
+
+For `permission denied`, first confirm the host user can access the device.
+On Debian/Ubuntu this normally means membership in `dialout`:
+
+```bash
+ls -l /dev/ttyUSB0
+sudo usermod --append --groups dialout "$USER"
+```
+
+Log out and back in after changing group membership. Compose also adds the
+container process to device group ID 20 by default. If the device has a
+different numeric group, set `SERIAL_GID` in `.env`; find it with:
+
+```bash
+stat --format '%g' /dev/ttyUSB0
+```
+
+If your Linux account is not UID/GID 1000, set `LOCAL_UID` and `LOCAL_GID` in
+`.env` to the output of `id -u` and `id -g`. This keeps files in
+`experiment-data/` writable by the host account.
+
+If the device is missing, check the cable, `dmesg --follow`, and the paths
+under `/dev/serial/by-id/`; then update `SERIAL_PORT` and run
+`docker compose up --force-recreate middleware`. The middleware retries a
+temporarily disconnected serial port. Docker's device mapping can become stale
+when USB is unplugged and re-enumerated, especially if its host path changes;
+after reconnecting, recreating the middleware service is the reliable recovery
+procedure.
+
+Docker Desktop on macOS and Windows runs Linux containers in a virtual machine
+and does not provide the same direct host USB-device mapping used by this
+Compose file. The hardware workflow is therefore not claimed or supported on
+those platforms. The server-only smoke test may still work, but USB passthrough
+requires platform-specific Docker Desktop/VM configuration and has not been
+validated here.
+
 ## Project layout
 
 | Path | Contents |
@@ -301,11 +464,11 @@ Open http://localhost:5000 for the **Q-Routing Debugger** — a real-time dashbo
 
 | View | What it shows |
 |------|---------------|
-| **Network Topology** | Directed graph with Q-value edge labels. Green edges = preferred next-hop (argmin Q). Blue = latest packet path. Red = loop edges. Sender (diamond), receiver (square) visually distinct. Short node labels (A-F), full ID on hover. |
+| **Network Topology** | Directed graph with Q-value edge labels. Green edges = preferred next-hop (argmin Q). Blue = latest packet path. Red = loop edges. Sender (diamond), receiver (square) visually distinct. |
 | **Hop Count (Learning Curve)** | Hops per packet with rolling average (window=5). Green markers = clean delivery, red = loop detected. Dashed line at y=1 shows theoretical optimum. |
 | **Convergence** | max |delta Q| per event on log scale. Trends toward zero as learning stabilizes. Dashed threshold at 0.01. |
 | **Q-Table Heatmap** | NxN grid (from/to) colored by Q-value intensity. Shows which edges have been explored and current value landscape. |
-| **Packet Details** | Table with packet #, hop count, loop flag, path (short labels), and ESP timestamp. Newest first. |
+| **Packet Details** | Table with packet #, hop count, loop flag, node-ID path, and ESP timestamp. Newest first. |
 | **Event Log** | Last 20 raw events for debugging data flow. |
 
 The dashboard updates automatically via Server-Sent Events (SSE) — no browser refresh needed. A status bar shows live packet count, loop count, latest/average hops, max |dQ|, and SSE connection state.

@@ -100,6 +100,8 @@ void updatePacketQTable(const String &node_from,
                         float step_time,
                         float t,
                         StaticJsonDocument<PACKET_JSON_CAPACITY> &doc);
+void ensureStateExists(JsonObject &q_table, const String &state_from,
+                       const String &state_to);
 void initializeLocalActions(const std::vector<NodeId> &neighbors);
 void copyLocalActionsToPacket(JsonObject q_table);
 void handleQFeedback(StaticJsonDocument<PACKET_JSON_CAPACITY> &doc,

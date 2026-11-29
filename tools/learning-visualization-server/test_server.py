@@ -48,6 +48,49 @@ class ResetEndpointTests(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 403)
 
+    def test_health_check_is_lightweight(self):
+        response = self.client.get('/api/health')
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json(), {'status': 'ok'})
+
+    def test_dashboard_uses_bundled_plotly(self):
+        page = self.client.get('/').get_data(as_text=True)
+
+        self.assertIn('/static/plotly-2.35.2.min.js', page)
+        self.assertNotIn('cdn.plot.ly', page)
+
+    def test_state_uses_actual_node_ids_without_letter_labels(self):
+        event = {
+            'current_packet_id': 1,
+            'current_node_id': '2133681206',
+            'q_table': {'434960473': {'2133681206': 0.5}},
+            'packets': [{
+                'packet_id': 1,
+                'steps': [{
+                    'node_from': '434960473',
+                    'node_to': '2133681206',
+                }],
+            }],
+        }
+
+        self.assertEqual(self.client.post('/data', json=event).status_code, 200)
+        api_state = self.client.get('/api/state').get_json()
+
+        self.assertEqual(api_state['nodes'], ['2133681206', '434960473'])
+        self.assertNotIn('node_labels', api_state)
+        self.assertEqual(
+            server.path_to_str(api_state['packets'][0]['steps']),
+            '434960473 -> 2133681206',
+        )
+
+    def test_heatmap_forces_numeric_looking_ids_onto_category_axes(self):
+        page = self.client.get('/').get_data(as_text=True)
+
+        self.assertEqual(page.count("type: 'category'"), 2)
+        self.assertEqual(page.count("categoryarray: nodes"), 2)
+        self.assertIn('automargin: true', page)
+
 
 if __name__ == '__main__':
     unittest.main()

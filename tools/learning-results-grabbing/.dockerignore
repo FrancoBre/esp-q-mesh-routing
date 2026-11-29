@@ -1,0 +1,4 @@
+__pycache__/
+*.py[cod]
+*.log
+learning_results_log.txt
