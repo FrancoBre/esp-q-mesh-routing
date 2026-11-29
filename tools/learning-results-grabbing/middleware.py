@@ -6,6 +6,7 @@ Q-routing (Boyan & Littman 1993).
 """
 import argparse
 import json
+import os
 import time
 from pathlib import Path
 
@@ -16,7 +17,10 @@ from serial.tools import list_ports
 serial_port = '/dev/ttyUSB0'
 baud_rate = 115200
 server_url = 'http://localhost:5000/data'
-log_file_path = Path(__file__).resolve().parent / 'learning_results_log.txt'
+data_dir = Path(os.environ.get(
+    'Q_ROUTING_DATA_DIR', Path(__file__).resolve().parent
+))
+log_file_path = data_dir / 'learning_results_log.txt'
 DELIVERY_MARKER = 'DELIVERY_DATA:'
 
 
@@ -105,6 +109,8 @@ def read_line(ser):
         return line
     except (UnicodeDecodeError, serial.SerialException) as e:
         print(f"Read error: {e}")
+        if isinstance(e, serial.SerialException):
+            ser.close()
         return None
 
 
@@ -135,6 +141,7 @@ def send_to_server(url, log_data):
 
 
 def log_to_file(line):
+    log_file_path.parent.mkdir(parents=True, exist_ok=True)
     with open(log_file_path, 'a') as f:
         f.write(line + '\n')
 
@@ -149,27 +156,40 @@ def main():
         ser.write(b'D\n')
         ser.flush()
 
-    while True:
-        if ser.in_waiting > 0:
-            line = read_line(ser)
-            if line:
-                print(line)
-                if DELIVERY_MARKER in line:
-                    log_data = extract_json(line)
-                    if log_data:
-                        log_data['received_at'] = time.time()
-                        if verbose:
-                            print("Extracted JSON, forwarding to server")
-                        log_to_file(line)
-                        if send_to_server(args.server, log_data):
-                            if verbose:
-                                print("Sent to server")
-                        else:
-                            print("Failed to send to server")
+    try:
+        while True:
+            try:
+                waiting = ser.in_waiting
+            except serial.SerialException as e:
+                print(f"Serial disconnected: {e}")
+                ser.close()
+                waiting = 0
 
-        if not ser.is_open:
-            print("Serial disconnected. Reconnecting...")
-            ser = open_serial_port(port, baud_rate)
+            if waiting > 0:
+                line = read_line(ser)
+                if line:
+                    print(line)
+                    if DELIVERY_MARKER in line:
+                        log_data = extract_json(line)
+                        if log_data:
+                            log_data['received_at'] = time.time()
+                            if verbose:
+                                print("Extracted JSON, forwarding to server")
+                            log_to_file(line)
+                            if send_to_server(args.server, log_data):
+                                if verbose:
+                                    print("Sent to server")
+                            else:
+                                print("Failed to send to server")
+
+            if not ser.is_open:
+                print("Serial disconnected. Reconnecting...")
+                ser = open_serial_port(port, baud_rate)
+    except KeyboardInterrupt:
+        print("Stopping middleware")
+    finally:
+        if ser.is_open:
+            ser.close()
 
 
 if __name__ == '__main__':

@@ -1,2 +1,9 @@
 tools/learning-visualization-server/received_data.log
 tools/learning-results-grabbing/learning_results_log.txt
+experiment-data/*
+!experiment-data/.gitkeep
+.env
+__pycache__/
+*.py[cod]
+.idea/
+.pio/

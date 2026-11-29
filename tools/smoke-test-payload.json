@@ -1,0 +1,36 @@
+{
+  "type": "PACKET_HOP",
+  "current_node_id": "2133681206",
+  "send_timestamp": 12345678,
+  "hyperparameters": {
+    "eta": 0.7
+  },
+  "current_packet_id": 1,
+  "hops_remaining": 22,
+  "packets": [
+    {
+      "packet_id": 1,
+      "steps": [
+        {
+          "hop": 0,
+          "node_from": "434939008",
+          "node_to": "434960473"
+        },
+        {
+          "hop": 1,
+          "node_from": "434960473",
+          "node_to": "2133681206"
+        }
+      ]
+    }
+  ],
+  "q_table": {
+    "434939008": {
+      "434960473": 0.5
+    },
+    "434960473": {
+      "2133681206": 0.3
+    },
+    "2133681206": {}
+  }
+}

@@ -4,6 +4,7 @@ Receives delivery data from middleware, provides real-time visualization
 of learning dynamics: topology, Q-values, hop counts, convergence, loops.
 """
 import json
+import os
 import time
 import queue
 import threading
@@ -11,7 +12,10 @@ from pathlib import Path
 
 from flask import Flask, request, Response, jsonify, render_template_string
 
-LOG_FILE = Path(__file__).resolve().parent / 'received_data.log'
+DATA_DIR = Path(os.environ.get(
+    'Q_ROUTING_DATA_DIR', Path(__file__).resolve().parent
+))
+LOG_FILE = DATA_DIR / 'received_data.log'
 
 app = Flask(__name__)
 
@@ -25,7 +29,6 @@ class SessionState:
 
     def __init__(self):
         self.nodes = set()
-        self.node_labels = {}           # node_id -> short label ("A", "B", ...)
         self.q_snapshots = []           # [(event_idx, timestamp, q_table)]
         self.packets = {}               # packet_id -> packet record dict
         self.events = []                # raw events, append-only
@@ -33,17 +36,12 @@ class SessionState:
         self.rolling_avg_hops = []      # window=5
         self.q_deltas = []              # max |delta Q| per event
         self.loop_count = 0
-        self._label_counter = 0
 
-    def _assign_labels(self, q_table):
-        """Assign short labels to nodes deterministically (sorted IDs)."""
-        all_ids = sorted(q_table.keys())
-        for nid in all_ids:
-            if nid not in self.node_labels:
-                label = chr(ord('A') + self._label_counter)
-                self.node_labels[nid] = label
-                self._label_counter += 1
-            self.nodes.add(nid)
+    def _track_nodes(self, q_table):
+        """Track every node ID present in the Q-table."""
+        self.nodes.update(q_table.keys())
+        for neighbors in q_table.values():
+            self.nodes.update(neighbors.keys())
 
     def _detect_loops(self, steps):
         """Return (has_loop, loop_nodes) from a packet's step list."""
@@ -91,7 +89,7 @@ class SessionState:
         self.events.append(event)
 
         q_table = event.get('q_table', {})
-        self._assign_labels(q_table)
+        self._track_nodes(q_table)
 
         # Q-table snapshot and delta
         q_delta = self._compute_q_delta(q_table)
@@ -149,7 +147,6 @@ class SessionState:
         sorted_packets = sorted(self.packets.values(), key=lambda p: p['packet_id'])
         return {
             'nodes': sorted(self.nodes),
-            'node_labels': self.node_labels,
             'q_table': self.get_latest_q_table(),
             'q_snapshots': [
                 {'event_idx': s[0], 'timestamp': s[1], 'q_table': s[2]}
@@ -207,17 +204,17 @@ def notify_listeners(data):
 # Helpers (kept for backward-compat with GET / rendering)
 # ---------------------------------------------------------------------------
 
-def path_to_str(steps, labels=None):
-    """Format path as A -> B -> C using short labels."""
+def path_to_str(steps):
+    """Format a path using the actual node IDs."""
     if not steps:
         return '-'
     parts = []
     for s in steps:
         nf = s.get('node_from', '?')
-        parts.append(labels.get(nf, nf) if labels else nf)
+        parts.append(nf)
     if steps:
         last = steps[-1].get('node_to', '?')
-        parts.append(labels.get(last, last) if labels else last)
+        parts.append(last)
     return ' -> '.join(parts)
 
 
@@ -233,6 +230,7 @@ def receive_data():
     with state_lock:
         packet_record = state.ingest_event(received, timestamp)
 
+        LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
         with open(LOG_FILE, 'a') as f:
             json.dump(received, f)
             f.write('\n')
@@ -246,7 +244,6 @@ def receive_data():
             'q_delta': state.q_deltas[-1] if state.q_deltas else 0,
             'hop_counts': state.hop_counts,
             'rolling_avg_hops': state.rolling_avg_hops,
-            'node_labels': state.node_labels,
             'nodes': sorted(state.nodes),
             'total_packets': len(state.packets),
             'loop_count': state.loop_count,
@@ -266,6 +263,12 @@ def api_state():
         return jsonify(state.to_api_state())
 
 
+@app.route('/api/health')
+def api_health():
+    """Lightweight readiness check for Docker Compose."""
+    return jsonify({'status': 'ok'})
+
+
 @app.route('/api/reset', methods=['POST'])
 def api_reset():
     """Clear persisted and in-memory experiment state from localhost only."""
@@ -275,6 +278,7 @@ def api_reset():
     global state
     with state_lock:
         state = SessionState()
+        LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
         LOG_FILE.write_text('')
 
     notify_listeners({'type': 'reset'})
@@ -313,7 +317,7 @@ PAGE_HTML = r'''
 <html>
 <head>
     <title>Q-Routing Debugger</title>
-    <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
+    <script src="/static/plotly-2.35.2.min.js"></script>
     <style>
         * { box-sizing: border-box; margin: 0; padding: 0; }
         body { font-family: 'Courier New', monospace; background: #1a1a2e; color: #e0e0e0; padding: 16px; }
@@ -393,7 +397,7 @@ PAGE_HTML = r'''
 <script>
 // ---- State ----
 let S = {
-    nodes: [], node_labels: {}, q_table: {}, packets: [],
+    nodes: [], q_table: {}, packets: [],
     hop_counts: [], rolling_avg_hops: [], q_deltas: [],
     q_snapshots: [], loop_count: 0, total_packets: 0, total_events: 0
 };
@@ -426,7 +430,6 @@ function connectSSE() {
         }
         // Update state incrementally
         S.nodes = d.nodes || S.nodes;
-        S.node_labels = d.node_labels || S.node_labels;
         S.q_table = d.q_table || S.q_table;
         S.hop_counts = d.hop_counts || S.hop_counts;
         S.rolling_avg_hops = d.rolling_avg_hops || S.rolling_avg_hops;
@@ -473,7 +476,6 @@ function renderStatusBar() {
 // ---- Topology ----
 function renderTopology() {
     const q = S.q_table;
-    const labels = S.node_labels;
     const nodes = S.nodes;
     if (!nodes.length) return;
 
@@ -551,7 +553,7 @@ function renderTopology() {
                 x: [x0, x1], y: [y0, y1],
                 mode: 'lines', line: {width, color},
                 hoverinfo: 'text',
-                text: `${labels[frm]||frm} -> ${labels[to]||to}: Q=${v.toFixed(3)}`,
+                text: `${frm} -> ${to}: Q=${v.toFixed(3)}`,
                 showlegend: false
             });
 
@@ -606,9 +608,8 @@ function renderTopology() {
     traces.push({
         x: nodes.map(n => pos[n][0]),
         y: nodes.map(n => pos[n][1]),
-        text: nodes.map(n => labels[n] || n),
-        customdata: nodes.map(n => n),
-        hovertemplate: '%{text} (%{customdata})<extra></extra>',
+        text: nodes,
+        hovertemplate: '%{text}<extra></extra>',
         mode: 'markers+text', textposition: 'top center',
         textfont: {size: 14, color: '#fff', family: 'Courier New'},
         marker: {size: 20, color: nodeColors, symbol: nodeSymbols,
@@ -693,11 +694,9 @@ function renderConvergenceChart() {
 // ---- Q-table heatmap ----
 function renderHeatmap() {
     const q = S.q_table;
-    const labels = S.node_labels;
     const nodes = S.nodes;
     if (!nodes.length) return;
 
-    const shortLabels = nodes.map(n => labels[n] || n);
     const z = nodes.map(frm =>
         nodes.map(to => {
             const v = (q[frm] || {})[to] || 0;
@@ -712,7 +711,7 @@ function renderHeatmap() {
     );
 
     const traces = [{
-        z, x: shortLabels, y: shortLabels, text, texttemplate: '%{text}',
+        z, x: nodes, y: nodes, text, texttemplate: '%{text}',
         type: 'heatmap',
         colorscale: [[0, '#0a0a1a'], [0.01, '#16213e'], [0.5, '#0f3460'], [1, '#e94560']],
         showscale: true,
@@ -720,8 +719,19 @@ function renderHeatmap() {
     }];
     const layout = {
         paper_bgcolor: '#16213e', plot_bgcolor: '#16213e',
-        xaxis: {title: 'To', color: '#aaa', side: 'bottom'},
-        yaxis: {title: 'From', color: '#aaa', autorange: 'reversed'},
+        // painlessMesh IDs contain only digits.  Without an explicit axis type,
+        // Plotly treats them as coordinates on a continuous numeric axis and
+        // stretches the heatmap cells across the ID range.
+        xaxis: {
+            title: 'To', color: '#aaa', side: 'bottom', type: 'category',
+            categoryorder: 'array', categoryarray: nodes,
+            tickangle: -35, automargin: true,
+        },
+        yaxis: {
+            title: 'From', color: '#aaa', type: 'category',
+            categoryorder: 'array', categoryarray: nodes,
+            autorange: 'reversed', automargin: true,
+        },
         margin: {l: 50, r: 20, t: 10, b: 50},
     };
     Plotly.react('heatmap-chart', traces, layout, {displayModeBar: false});
@@ -730,13 +740,12 @@ function renderHeatmap() {
 // ---- Packet table ----
 function renderPacketTable() {
     const tbody = document.querySelector('#packet-table tbody');
-    const labels = S.node_labels;
     // Show newest first
     const pkts = [...S.packets].reverse();
     tbody.innerHTML = pkts.map(p => {
         const pathStr = (p.steps || []).map((s, i) => {
-            const from = labels[s.node_from] || s.node_from;
-            const to = labels[s.node_to] || s.node_to;
+            const from = s.node_from;
+            const to = s.node_to;
             return i === 0 ? from + ' -> ' + to : to;
         }).join(' -> ') || '-';
         const loopClass = p.has_loop ? 'loop-yes' : 'loop-no';
@@ -758,9 +767,8 @@ function renderEventLog() {
     // On initial load, populate from packets
     if (!eventLog.length && S.packets.length) {
         S.packets.slice(-20).reverse().forEach(p => {
-            const lbl = S.node_labels;
-            const pathStr = (p.steps || []).map(s => (lbl[s.node_from]||s.node_from)).join('->');
-            const last = p.steps && p.steps.length ? (lbl[p.steps[p.steps.length-1].node_to]||'?') : '';
+            const pathStr = (p.steps || []).map(s => s.node_from).join('->');
+            const last = p.steps && p.steps.length ? p.steps[p.steps.length-1].node_to : '';
             eventLog.push(`Pkt #${p.packet_id}: ${p.hop_count} hops [${pathStr}->${last}]${p.has_loop ? ' LOOP' : ''}`);
         });
     }
